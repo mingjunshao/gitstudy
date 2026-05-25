@@ -15,29 +15,50 @@ class GitCommandThread(QThread):
     output_signal = pyqtSignal(str)
     finished_signal = pyqtSignal(bool, str)
 
-    def __init__(self, command, cwd):
+    def __init__(self, command, cwd, encoding='auto'):
         super().__init__()
         self.command = command
         self.cwd = cwd
+        self.encoding = encoding
+    
+    def decode_output(self, data):
+        """尝试多种编码解码输出"""
+        if self.encoding != 'auto':
+            try:
+                return data.decode(self.encoding)
+            except UnicodeDecodeError:
+                pass
+        
+        encodings = ['utf-8', 'gbk', 'gb2312', 'gb18030', 'cp936', 'latin-1']
+        
+        for encoding in encodings:
+            try:
+                return data.decode(encoding)
+            except UnicodeDecodeError:
+                continue
+        
+        # 如果所有编码都失败，使用 utf-8 替换模式
+        return data.decode('utf-8', errors='replace')
 
     def run(self):
         try:
+            # 使用二进制模式读取，然后手动解码
             process = subprocess.Popen(
                 self.command,
                 shell=True,
                 cwd=self.cwd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                text=True,
-                encoding='utf-8',
-                errors='replace'
+                text=False  # 二进制模式
             )
 
             output = []
+            # 逐行读取并解码
             for line in process.stdout:
-                line = line.rstrip()
-                output.append(line)
-                self.output_signal.emit(line)
+                line = self.decode_output(line).rstrip('\r\n')
+                if line:  # 只发送非空行
+                    output.append(line)
+                    self.output_signal.emit(line)
 
             process.wait()
             success = process.returncode == 0
@@ -54,6 +75,7 @@ class GitToolGUI(QMainWindow):
         self.repo_path = ""
         self.command_history = []
         self.current_thread = None
+        self.current_encoding = 'auto'  # 默认自动检测编码
         self.init_ui()
 
     def init_ui(self):
@@ -84,6 +106,24 @@ class GitToolGUI(QMainWindow):
 
         path_layout.addRow('本地缓存位置:', self.cache_path_edit)
         path_layout.addRow('本地仓库位置:', self.repo_path_edit)
+        
+        # 添加编码选择
+        encoding_layout = QHBoxLayout()
+        encoding_layout.addWidget(QLabel('输出编码:'))
+        self.encoding_combo = QComboBox()
+        self.encoding_combo.addItems([
+            '自动检测 (auto)',
+            'UTF-8',
+            'GBK',
+            'GB2312',
+            'GB18030',
+            'CP936',
+            'Latin-1'
+        ])
+        self.encoding_combo.currentIndexChanged.connect(self.on_encoding_changed)
+        encoding_layout.addWidget(self.encoding_combo)
+        path_layout.addRow('', encoding_layout)
+        
         path_layout.addRow('', self.select_repo_btn)
         path_group.setLayout(path_layout)
         main_layout.addWidget(path_group)
@@ -414,6 +454,23 @@ class GitToolGUI(QMainWindow):
         timestamp = datetime.now().strftime('%H:%M:%S')
         self.log_text.append(f'[{timestamp}] {message}')
     
+    def on_encoding_changed(self, index):
+        """处理编码选择变化"""
+        encoding_map = {
+            0: 'auto',
+            1: 'utf-8',
+            2: 'gbk',
+            3: 'gb2312',
+            4: 'gb18030',
+            5: 'cp936',
+            6: 'latin-1'
+        }
+        self.current_encoding = encoding_map.get(index, 'auto')
+        if self.current_encoding == 'auto':
+            self.log('🔧 已设置为自动检测编码模式')
+        else:
+            self.log(f'🔧 已设置编码为: {self.current_encoding}')
+    
     def toggle_custom_command(self, state):
         if state == Qt.Checked:
             self.custom_command_edit.setEnabled(True)
@@ -457,7 +514,7 @@ class GitToolGUI(QMainWindow):
         self.history_list.insertItem(0, QListWidgetItem(f'{datetime.now().strftime("%H:%M:%S")} - {command}'))
         self.command_history.append((datetime.now(), command))
         
-        self.current_thread = GitCommandThread(command, self.repo_path)
+        self.current_thread = GitCommandThread(command, self.repo_path, self.current_encoding)
         self.current_thread.output_signal.connect(self.result_text.append)
         self.current_thread.finished_signal.connect(self.on_command_finished)
         self.execute_btn.setEnabled(False)
@@ -468,6 +525,36 @@ class GitToolGUI(QMainWindow):
     def on_command_finished(self, success, output):
         if success:
             self.log('✅ 命令执行成功')
+            
+            # 显示成功的结果信息
+            if output and output.strip():
+                self.log('📋 执行结果:')
+                
+                # 根据输出内容判断并格式化显示
+                lines = output.strip().split('\n')
+                if len(lines) <= 5:
+                    # 简短输出直接在日志中显示
+                    for line in lines:
+                        if line.strip():
+                            self.log(f'   {line}')
+                else:
+                    # 长输出在日志中显示摘要
+                    self.log(f'   共 {len(lines)} 行输出，详细内容请查看「执行结果」标签页')
+                
+                # 在结果区域添加格式化的成功信息
+                self.result_text.append('\n' + '='*50)
+                self.result_text.append('执行成功结果:')
+                self.result_text.append('='*50)
+                
+                # 尝试根据命令类型进行特殊格式化
+                current_cmd = ""
+                if self.use_custom_command.isChecked():
+                    current_cmd = self.custom_command_edit.text().strip()
+                else:
+                    current_cmd = self.command_display.text().strip()
+                
+                # 对特定命令进行格式化显示
+                self.format_command_output(current_cmd, output)
         else:
             error_msg = f'❌ 命令执行失败'
             self.log(error_msg)
@@ -488,6 +575,47 @@ class GitToolGUI(QMainWindow):
         
         self.execute_btn.setEnabled(True)
         self.copy_btn.setEnabled(True)
+    
+    def format_command_output(self, command, output):
+        """根据命令类型格式化输出结果"""
+        # git status
+        if 'status' in command:
+            self.result_text.append('\n📊 状态概要:')
+            self.result_text.append(output)
+        
+        # git log
+        elif 'log' in command:
+            self.result_text.append('\n📜 提交历史:')
+            self.result_text.append(output)
+        
+        # git branch
+        elif 'branch' in command and not ('add' in command or 'remove' in command):
+            self.result_text.append('\n🌿 分支列表:')
+            self.result_text.append(output)
+        
+        # git diff
+        elif 'diff' in command:
+            self.result_text.append('\n📝 文件差异:')
+            self.result_text.append(output)
+        
+        # git remote
+        elif 'remote' in command and '-v' in command:
+            self.result_text.append('\n🌐 远程仓库信息:')
+            self.result_text.append(output)
+        
+        # git config
+        elif 'config' in command and '--list' in command:
+            self.result_text.append('\n⚙️ 配置信息:')
+            self.result_text.append(output)
+        
+        # git tag
+        elif 'tag' in command and 'push' not in command:
+            self.result_text.append('\n🏷️ 标签列表:')
+            self.result_text.append(output)
+        
+        # 其他情况直接显示
+        else:
+            self.result_text.append(output)
 
 
 def main():
